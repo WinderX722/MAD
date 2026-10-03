@@ -55,7 +55,7 @@ volatile bool btn_pressed[4] = {false, false, false, false};
 uint32_t score = 0;
 uint32_t combo = 0;
 uint32_t start_time = 0;
-
+volatile uint32_t global_time = 0;
 #define MAX_NOTES 35
 typedef struct {
     uint32_t hit_time;
@@ -207,17 +207,19 @@ int main(void)
 	              ILI9341_Draw_Text("Btn1:OK 2:Dn 3:Up", 18, 250, GREEN, 2, BLACK);
 	          }
 	          else if (current_state == STATE_PLAYING) {
-	              score = 0;
-	              combo = 0;
-	              Load_Song(selected_song);
+	                      score = 0;
+	                      combo = 0;
+	                      Load_Song(selected_song);
 
-	              // เคลียร์ค่าปุ่มกดค้างก่อนเริ่มเกม
-	              for(int i=0; i<4; i++) btn_pressed[i] = false;
+	                      for(int i=0; i<4; i++) btn_pressed[i] = false;
 
-	              start_time = HAL_GetTick();
-	              ILI9341_Draw_Horizontal_Line(0, HIT_LINE_Y, 240, RED);
+	                      global_time = 0; // รีเซ็ตเวลา
+	                      HAL_TIM_Base_Start_IT(&htim4); // เริ่มนับเวลาผ่าน Interrupt
+
+	                      ILI9341_Draw_Horizontal_Line(0, HIT_LINE_Y, 240, RED);
 	          }
 	          else if (current_state == STATE_RESULT) {
+	        	  HAL_TIM_Base_Stop_IT(&htim4);
 	              char buf[32];
 	              ILI9341_Draw_Text("RESULT", 84, 40, YELLOW, 2, BLACK);
 
@@ -231,89 +233,127 @@ int main(void)
 	          }
 	      }
 
-	      if (current_state == STATE_PLAYING) {
-	          uint32_t current_time = HAL_GetTick() - start_time;
+	  if (current_state == STATE_PLAYING) {
 	          bool all_notes_done = true;
 
-	          // --- ส่วนที่ 1: ตรวจสอบการกดปุ่มจากผู้เล่น ---
+	          // --- ส่วนที่ 1: ตรวจสอบการกดปุ่ม (EXTI) ---
 	          for (int lane = 0; lane < 4; lane++) {
 	              if (btn_pressed[lane]) {
-	                  btn_pressed[lane] = false; // รีเซ็ตแฟล็ก
-
-	                  // หาตัวโน้ตที่ใกล้ที่สุดในเลนนี้
+	                  btn_pressed[lane] = false;
 	                  for (int i = 0; i < note_count; i++) {
 	                      if (beatmap[i].lane == lane && !beatmap[i].hit && beatmap[i].active) {
-	                          int32_t time_diff = abs((int32_t)beatmap[i].hit_time - (int32_t)current_time);
+	                          // เปลี่ยนจาก current_time เป็น global_time
+	                          int32_t time_diff = abs((int32_t)beatmap[i].hit_time - (int32_t)global_time);
+
 
 	                          if (time_diff <= 100) {
-	                              score += 100; // Perfect
-	                              combo++;
+	                          	   score += 100; // Perfect
+	                          	   combo++;
 	                          } else if (time_diff <= 250) {
-	                              score += 50;  // Great
-	                              combo++;
+	                          	  score += 50;  // Great
+	                          	  combo++;
 	                          } else {
-	                              combo = 0;    // Miss
+	                            combo = 0;    // Miss
 	                          }
 
-	                          beatmap[i].hit = true;
-	                          beatmap[i].active = false;
+	                          	beatmap[i].hit = true;
+	                          	beatmap[i].active = false;
 
-	                          // ลบตัวโน้ตออกจากหน้าจออย่างปลอดภัย
-	                          uint16_t x_pos = 20 + (beatmap[i].lane * 55);
-	                          if (beatmap[i].last_y >= 0 && beatmap[i].last_y < 320) {
-	                              int16_t y_bottom = (beatmap[i].last_y + 15 < 320) ? beatmap[i].last_y + 15 : 319;
-	                              ILI9341_Draw_Filled_Rectangle_Coord(x_pos, beatmap[i].last_y, x_pos + 40, y_bottom, BLACK);
-	                          }
-	                          break; // ทำลายลูปเพื่อจัดการโน้ตทีละตัว
+	                          	// ลบตัวโน้ตออกจากหน้าจออย่างปลอดภัย
+	                          	uint16_t x_pos = 20 + (beatmap[i].lane * 55);
+	                          	int16_t clear_top = (beatmap[i].last_y < 0) ? 0 : beatmap[i].last_y;
+	                          	int16_t clear_bottom = beatmap[i].last_y + 15;
+	                          	if (clear_bottom > 319) clear_bottom = 319;
+
+	                          	if (clear_bottom >= 0 && clear_top <= clear_bottom) {
+	                          	    ILI9341_Draw_Filled_Rectangle_Coord(x_pos, clear_top, x_pos + 40, clear_bottom, BLACK);
+	                          	   }
+	                          	break; // ทำลายลูปเพื่อจัดการโน้ตทีละตัว
 	                      }
 	                  }
 	              }
 	          }
+
 
 	          // --- ส่วนที่ 2: อัปเดตตำแหน่งของตัวโน้ต ---
-	          for (int i = 0; i < note_count; i++) {
-	              if (!beatmap[i].hit) {
-	                  all_notes_done = false;
+	                    for (int i = 0; i < note_count; i++) {
+	                        if (!beatmap[i].hit) {
+	                            all_notes_done = false;
 
-	                  int32_t time_diff = (int32_t)beatmap[i].hit_time - (int32_t)current_time;
-	                  int16_t current_y = HIT_LINE_Y - (int16_t)(time_diff * FALL_SPEED);
+	                            int32_t time_to_hit = (int32_t)beatmap[i].hit_time - (int32_t)global_time;
+	                            if (time_to_hit * FALL_SPEED <= HIT_LINE_Y + 20) {
+	                                beatmap[i].active = true;
+	                            }
 
-	                  if (current_y > -20 && current_y < 320) {
-	                      beatmap[i].active = true;
-	                      beatmap[i].y = current_y;
-	                      uint16_t x_pos = 20 + (beatmap[i].lane * 55);
+	                            int16_t current_y = beatmap[i].y;
 
-	                      if (beatmap[i].y != beatmap[i].last_y) {
-	                          if (beatmap[i].last_y >= 0 && beatmap[i].last_y < 320) {
-	                              int16_t y_bottom = (beatmap[i].last_y + 15 < 320) ? beatmap[i].last_y + 15 : 319;
-	                              ILI9341_Draw_Filled_Rectangle_Coord(x_pos, beatmap[i].last_y, x_pos + 40, y_bottom, BLACK);
-	                          }
-	                          if (beatmap[i].y >= 0 && beatmap[i].y < 320) {
-	                              int16_t y_bottom = (beatmap[i].y + 15 < 320) ? beatmap[i].y + 15 : 319;
-	                              ILI9341_Draw_Filled_Rectangle_Coord(x_pos, beatmap[i].y, x_pos + 40, y_bottom, CYAN);
-	                          }
-	                          beatmap[i].last_y = beatmap[i].y;
-	                      }
-	                  }
+	                            // เริ่มวาดเมื่อปลายโน้ตโผล่พ้นขอบบนจอ (current_y + 15 >= 0)
+	                            if (beatmap[i].active && current_y + 15 >= 0 && current_y < 320) {
+	                                uint16_t x_pos = 20 + (beatmap[i].lane * 55);
 
-	                  // ถ้าตัวโน้ตหลุดขอบจอล่าง
-	                  if (current_y >= 320 && beatmap[i].active) {
-	                      beatmap[i].hit = true;
-	                      beatmap[i].active = false;
-	                      combo = 0;
-	                      uint16_t x_pos = 20 + (beatmap[i].lane * 55);
+	                                if (current_y != beatmap[i].last_y) {
 
-	                      if (beatmap[i].last_y >= 0 && beatmap[i].last_y < 320) {
-	                          ILI9341_Draw_Filled_Rectangle_Coord(x_pos, beatmap[i].last_y, x_pos + 40, 319, BLACK);
-	                      }
-	                  }
-	              }
-	          }
+	                                    // 1. ลบเฉพาะ "ส่วนหาง" ที่ลอยผ่านมาแล้ว
+	                                    if (current_y > beatmap[i].last_y) {
+	                                        int16_t clear_top = (beatmap[i].last_y < 0) ? 0 : beatmap[i].last_y;
+
+	                                        // [แก้บักตรงนี้] สั่งลบกินพื้นที่ลงมาเผื่อ 1 พิกเซล เพื่อบังคับให้ไลบรารีทำงานเสมอ
+	                                        int16_t clear_bottom = current_y + 1;
+
+	                                        // เคลียร์ความยาวไม่เกินขนาดของตัวโน้ต
+	                                        if (clear_bottom > beatmap[i].last_y + 15) {
+	                                            clear_bottom = beatmap[i].last_y + 15;
+	                                        }
+	                                        if (clear_bottom > 319) clear_bottom = 319;
+
+	                                        if (clear_bottom >= 0 && clear_top <= clear_bottom) {
+	                                            ILI9341_Draw_Filled_Rectangle_Coord(x_pos, clear_top, x_pos + 40, clear_bottom, BLACK);
+	                                        }
+	                                    }
+
+	                                    // 2. วาดตัวโน้ตใหม่ (วาดทับลงไปเลย)
+	                                    int16_t draw_y = (current_y < 0) ? 0 : current_y;
+	                                    int16_t y_bottom = (current_y + 15 < 320) ? current_y + 15 : 319;
+	                                    ILI9341_Draw_Filled_Rectangle_Coord(x_pos, draw_y, x_pos + 40, y_bottom, CYAN);
+
+	                                    beatmap[i].last_y = current_y;
+	                                }
+	                            }
+
+	                            // 3. ถ้าตัวโน้ตหลุดขอบจอล่าง
+	                            if (current_y >= 320 && beatmap[i].active) {
+	                                beatmap[i].hit = true;
+	                                beatmap[i].active = false;
+	                                combo = 0;
+
+	                                uint16_t x_pos = 20 + (beatmap[i].lane * 55);
+	                                int16_t clear_top = (beatmap[i].last_y < 0) ? 0 : beatmap[i].last_y;
+	                                int16_t clear_bottom = beatmap[i].last_y + 15;
+	                                if (clear_bottom > 319) clear_bottom = 319;
+
+	                                if (clear_bottom >= 0 && clear_top <= clear_bottom) {
+	                                    ILI9341_Draw_Filled_Rectangle_Coord(x_pos, clear_top, x_pos + 40, clear_bottom, BLACK);
+	                                }
+	                            }
+	                        }
+	                    }
+
+	                    // วาดเส้น Hit Line ซ้ำเพื่อปิดรอยแหว่ง
+	                    ILI9341_Draw_Horizontal_Line(0, HIT_LINE_Y, 240, RED);
+
+	                    char score_buf[20];
+	                    sprintf(score_buf, "%06lu", score);
+	                    ILI9341_Draw_Text(score_buf, 10, 10, WHITE, 2, BLACK);
+
+	                    if (all_notes_done) {
+	                        current_state = STATE_RESULT;
+	                        state_changed = true;
+	                    }
 	          ILI9341_Draw_Horizontal_Line(0, HIT_LINE_Y, 240, RED);
 
-	          char score_buf[20];
-	          sprintf(score_buf, "%06lu", score);
-	          ILI9341_Draw_Text(score_buf, 10, 10, WHITE, 2, BLACK);
+	          char score_buf2[20];
+	          sprintf(score_buf2, "%06lu", score);
+	          ILI9341_Draw_Text(score_buf2, 10, 10, WHITE, 2, BLACK);
 
 	          if (all_notes_done) {
 	              current_state = STATE_RESULT;
@@ -324,10 +364,10 @@ int main(void)
 	      HAL_Delay(10);
 	    }
 
-}
+
 
   /* USER CODE END 3 */
-
+}
 
 /**
   * @brief System Clock Configuration
@@ -415,6 +455,7 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin) {
         } else if (btn == 0) { // ยืนยัน
             current_state = STATE_PLAYING;
             state_changed = true;
+
         }
     }
     else if (current_state == STATE_RESULT) {
@@ -424,6 +465,24 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin) {
     else if (current_state == STATE_PLAYING) {
         // แจ้งบอกลูป Main ว่าเลนนี้ถูกกดแล้ว
         btn_pressed[btn] = true;
+    }
+}
+
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim) {
+    if (htim->Instance == TIM4) { // ตรวจสอบว่าเป็น Timer ที่เราใช้
+        if (current_state == STATE_PLAYING) {
+            // 1. อัปเดตตัวแปรเวลาของระบบ Global Time[cite: 3]
+            global_time++;
+
+            // 2. คำนวณตำแหน่งใหม่ของตัวโน้ต[cite: 3]
+            for (int i = 0; i < note_count; i++) {
+                if (!beatmap[i].hit && beatmap[i].active) {
+                    int32_t time_diff = (int32_t)beatmap[i].hit_time - (int32_t)global_time;
+                    beatmap[i].y = HIT_LINE_Y - (int16_t)(time_diff * FALL_SPEED);
+                }
+            }
+            // 3. เคลียร์ค่าสถานะ Interrupt (HAL จัดการให้โดยอัตโนมัติเมื่อจบฟังก์ชันนี้)[cite: 3]
+        }
     }
 }
 
