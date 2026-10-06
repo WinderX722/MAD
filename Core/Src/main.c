@@ -30,6 +30,7 @@
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
 #include <stdio.h>
+#include <string.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include "ILI9341_STM32_Driver.h"
@@ -54,9 +55,12 @@ volatile bool btn_pressed[4] = {false, false, false, false};
 
 uint32_t score = 0;
 uint32_t combo = 0;
+uint32_t max_combo = 0;
+uint32_t feedback_until = 0;
 uint32_t start_time = 0;
 volatile uint32_t global_time = 0;
 #define MAX_NOTES 35
+#define NOTE_AREA_TOP 100
 typedef struct {
     uint32_t hit_time;
     uint8_t lane;
@@ -125,6 +129,123 @@ void Load_Song(int song_index) {
         }
     }
 }
+void Update_Combo_Display(void)
+{
+    char combo_buf[20];
+
+    // ลบพื้นที่ Combo เดิม
+    ILI9341_Draw_Filled_Rectangle_Coord(
+        5, 35, 150, 60, BLACK
+    );
+
+    sprintf(combo_buf, "COMBO: %lu", combo);
+
+    ILI9341_Draw_Text(
+        combo_buf,
+        5,
+        35,
+        WHITE,
+        2,
+        BLACK
+    );
+}
+void Show_Hit_Feedback(const char *text)
+{
+    uint16_t color = WHITE;
+
+    if (strcmp(text, "PERFECT!") == 0)
+    {
+        color = YELLOW;
+    }
+    else if (strcmp(text, "GREAT!") == 0)
+    {
+        color = GREEN;
+    }
+    else if (strcmp(text, "MISS!") == 0)
+    {
+        color = RED;
+    }
+
+    // ลบข้อความเก่า
+    ILI9341_Draw_Filled_Rectangle_Coord(
+        40, 65, 200, 95, BLACK
+    );
+
+    // คำนวณ X ให้อยู่กลางจอ
+    uint16_t text_width = strlen(text) * 12;
+    uint16_t x = (240 - text_width) / 2;
+
+    ILI9341_Draw_Text(
+        text,
+        x,
+        70,
+        color,
+        2,
+        BLACK
+    );
+
+    feedback_until = HAL_GetTick() + 1000;
+}
+void RGB_SetColor(uint16_t r, uint16_t g, uint16_t b)
+{
+    __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, r);
+    __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, g);
+    __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_4, b);
+}
+void Update_RGB_By_Combo(uint32_t combo)
+{
+    if (combo == 0)
+    {
+        RGB_SetColor(0, 0, 0);
+        return;
+    }
+
+    uint32_t section = note_count / 3;
+
+    if (section < 1)
+        section = 1;
+
+    // ช่วงที่ 1 : เขียว
+    if (combo <= section)
+    {
+        uint16_t brightness;
+
+        if (section == 1)
+            brightness = 500;
+        else
+            brightness = 150 + ((combo - 1) * 350) / (section - 1);
+
+        RGB_SetColor(0, brightness, 50);
+    }
+
+    // ช่วงที่ 2 : ฟ้า
+    else if (combo <= section * 2)
+    {
+        uint32_t local_combo = combo - section;
+        uint16_t brightness;
+
+        if (section == 1)
+            brightness = 800;
+        else
+            brightness = 300 + ((local_combo - 1) * 600) / (section - 1);
+
+        RGB_SetColor(0, brightness, brightness);
+    }
+
+    // ช่วงที่ 3 : ม่วง
+    else
+    {
+        uint32_t local_combo = combo - (section * 2);
+        uint16_t brightness;
+
+        if (section == 1)
+            brightness = 1000;
+        else
+            brightness = 400 + ((local_combo - 1) * 600) / (section - 1);
+
+        RGB_SetColor(brightness, 0, brightness);
+    }
+}
 /* USER CODE END 0 */
 
 /**
@@ -169,7 +290,13 @@ int main(void)
   MX_GPIO_Init();
   MX_SPI5_Init();
   MX_TIM2_Init();
+  MX_TIM3_Init();
   MX_TIM4_Init();
+  HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1);
+  HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_2);
+  HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_4);
+
+  RGB_SetColor(0, 0, 0);
   /* USER CODE BEGIN 2 */
   ILI9341_Init(); // เริ่มต้นจอ LCD
     ILI9341_Set_Rotation(SCREEN_VERTICAL_1); // ตั้งจอแนวตั้ง
@@ -207,16 +334,29 @@ int main(void)
 	              ILI9341_Draw_Text("Btn1:OK 2:Dn 3:Up", 18, 250, GREEN, 2, BLACK);
 	          }
 	          else if (current_state == STATE_PLAYING) {
-	                      score = 0;
-	                      combo = 0;
-	                      Load_Song(selected_song);
+	              score = 0;
+	              combo = 0;
+	              max_combo = 0;
+	              feedback_until = 0;
 
-	                      for(int i=0; i<4; i++) btn_pressed[i] = false;
+	              Load_Song(selected_song);
 
-	                      global_time = 0; // รีเซ็ตเวลา
-	                      HAL_TIM_Base_Start_IT(&htim4); // เริ่มนับเวลาผ่าน Interrupt
+	              for(int i = 0; i < 4; i++)
+	                  btn_pressed[i] = false;
 
-	                      ILI9341_Draw_Horizontal_Line(0, HIT_LINE_Y, 240, RED);
+	              global_time = 0;
+
+	              HAL_TIM_Base_Start_IT(&htim4);
+
+	              Update_Combo_Display();
+	              Update_RGB_By_Combo(combo);
+
+	              ILI9341_Draw_Horizontal_Line(
+	                  0,
+	                  HIT_LINE_Y,
+	                  240,
+	                  RED
+	              );
 	          }
 	          else if (current_state == STATE_RESULT) {
 	        	  HAL_TIM_Base_Stop_IT(&htim4);
@@ -226,7 +366,7 @@ int main(void)
 	              sprintf(buf, "SCORE: %lu", score);
 	              ILI9341_Draw_Text(buf, 30, 100, WHITE, 2, BLACK);
 
-	              sprintf(buf, "MAX COMBO: %lu", combo);
+	              sprintf(buf, "MAX COMBO: %lu", max_combo);
 	              ILI9341_Draw_Text(buf, 30, 140, WHITE, 2, BLACK);
 
 	              ILI9341_Draw_Text("PRESS TO RETURN", 30, 240, GREEN, 2, BLACK);
@@ -234,6 +374,15 @@ int main(void)
 	      }
 
 	  if (current_state == STATE_PLAYING) {
+		  if (feedback_until != 0 &&
+		      HAL_GetTick() >= feedback_until)
+		  {
+		      ILI9341_Draw_Filled_Rectangle_Coord(
+		          40, 65, 200, 95, BLACK
+		      );
+
+		      feedback_until = 0;
+		  }
 	          bool all_notes_done = true;
 
 	          // --- ส่วนที่ 1: ตรวจสอบการกดปุ่ม (EXTI) ---
@@ -247,21 +396,46 @@ int main(void)
 
 
 	                          if (time_diff <= 100) {
-	                          	   score += 100; // Perfect
-	                          	   combo++;
-	                          } else if (time_diff <= 250) {
-	                          	  score += 50;  // Great
-	                          	  combo++;
-	                          } else {
-	                            combo = 0;    // Miss
+	                              score += 100;
+	                              combo++;
+
+	                              Show_Hit_Feedback("PERFECT!");
+
+	                              if (combo > max_combo)
+	                                  max_combo = combo;
+
+	                              Update_RGB_By_Combo(combo);
 	                          }
+	                          else if (time_diff <= 250) {
+	                              score += 50;
+	                              combo++;
+
+	                              Show_Hit_Feedback("GREAT!");
+
+	                              if (combo > max_combo)
+	                                  max_combo = combo;
+
+	                              Update_RGB_By_Combo(combo);
+	                          }
+	                          else {
+	                              combo = 0;
+
+	                              Show_Hit_Feedback("MISS!");
+
+	                              Update_RGB_By_Combo(combo);
+	                          }
+
+	                          Update_Combo_Display();
 
 	                          	beatmap[i].hit = true;
 	                          	beatmap[i].active = false;
 
 	                          	// ลบตัวโน้ตออกจากหน้าจออย่างปลอดภัย
 	                          	uint16_t x_pos = 20 + (beatmap[i].lane * 55);
-	                          	int16_t clear_top = (beatmap[i].last_y < 0) ? 0 : beatmap[i].last_y;
+	                          	int16_t clear_top = beatmap[i].last_y;
+
+	                          	if (clear_top < NOTE_AREA_TOP)
+	                          	    clear_top = NOTE_AREA_TOP;
 	                          	int16_t clear_bottom = beatmap[i].last_y + 15;
 	                          	if (clear_bottom > 319) clear_bottom = 319;
 
@@ -288,7 +462,9 @@ int main(void)
 	                            int16_t current_y = beatmap[i].y;
 
 	                            // เริ่มวาดเมื่อปลายโน้ตโผล่พ้นขอบบนจอ (current_y + 15 >= 0)
-	                            if (beatmap[i].active && current_y + 15 >= 0 && current_y < 320) {
+	                            if (beatmap[i].active &&
+	                                current_y + 15 >= NOTE_AREA_TOP &&
+	                                current_y < 320) {
 	                                uint16_t x_pos = 20 + (beatmap[i].lane * 55);
 
 	                                if (current_y != beatmap[i].last_y) {
@@ -312,7 +488,10 @@ int main(void)
 	                                    }
 
 	                                    // 2. วาดตัวโน้ตใหม่ (วาดทับลงไปเลย)
-	                                    int16_t draw_y = (current_y < 0) ? 0 : current_y;
+	                                    int16_t draw_y = current_y;
+
+	                                    if (draw_y < NOTE_AREA_TOP)
+	                                        draw_y = NOTE_AREA_TOP;
 	                                    int16_t y_bottom = (current_y + 15 < 320) ? current_y + 15 : 319;
 	                                    ILI9341_Draw_Filled_Rectangle_Coord(x_pos, draw_y, x_pos + 40, y_bottom, CYAN);
 
@@ -324,10 +503,19 @@ int main(void)
 	                            if (current_y >= 320 && beatmap[i].active) {
 	                                beatmap[i].hit = true;
 	                                beatmap[i].active = false;
+
 	                                combo = 0;
 
+	                                Show_Hit_Feedback("MISS!");
+
+	                                Update_Combo_Display();
+	                                Update_RGB_By_Combo(combo);
+
 	                                uint16_t x_pos = 20 + (beatmap[i].lane * 55);
-	                                int16_t clear_top = (beatmap[i].last_y < 0) ? 0 : beatmap[i].last_y;
+	                                int16_t clear_top = beatmap[i].last_y;
+
+	                                if (clear_top < NOTE_AREA_TOP)
+	                                    clear_top = NOTE_AREA_TOP;
 	                                int16_t clear_bottom = beatmap[i].last_y + 15;
 	                                if (clear_bottom > 319) clear_bottom = 319;
 
@@ -342,23 +530,16 @@ int main(void)
 	                    ILI9341_Draw_Horizontal_Line(0, HIT_LINE_Y, 240, RED);
 
 	                    char score_buf[20];
-	                    sprintf(score_buf, "%06lu", score);
-	                    ILI9341_Draw_Text(score_buf, 10, 10, WHITE, 2, BLACK);
+	                    sprintf(score_buf, "SCORE:%06lu", score);
+	                    ILI9341_Draw_Text(score_buf, 5, 10, WHITE, 2, BLACK);
+
+	                    Update_Combo_Display();
 
 	                    if (all_notes_done) {
 	                        current_state = STATE_RESULT;
 	                        state_changed = true;
 	                    }
-	          ILI9341_Draw_Horizontal_Line(0, HIT_LINE_Y, 240, RED);
 
-	          char score_buf2[20];
-	          sprintf(score_buf2, "%06lu", score);
-	          ILI9341_Draw_Text(score_buf2, 10, 10, WHITE, 2, BLACK);
-
-	          if (all_notes_done) {
-	              current_state = STATE_RESULT;
-	              state_changed = true;
-	          }
 	      }
 
 	      HAL_Delay(10);
@@ -463,6 +644,7 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin) {
         state_changed = true;
     }
     else if (current_state == STATE_PLAYING) {
+
         // แจ้งบอกลูป Main ว่าเลนนี้ถูกกดแล้ว
         btn_pressed[btn] = true;
     }
