@@ -60,8 +60,8 @@ all: main-build
 main-build: Assignment.elf secondary-outputs
 
 # Tool invocations
-Assignment.elf Assignment.map: $(OBJS) $(USER_OBJS) C:\Users\User\Documents\STM\Assignment\STM32F767ZITX_FLASH.ld makefile objects.list $(OPTIONAL_TOOL_DEPS)
-	arm-none-eabi-gcc -o "Assignment.elf" @"objects.list" $(USER_OBJS) $(LIBS) -mcpu=cortex-m7 -T"C:\Users\User\Documents\STM\Assignment\STM32F767ZITX_FLASH.ld" --specs=nosys.specs -Wl,-Map="Assignment.map" -Wl,--gc-sections -static --specs=nano.specs -mfpu=fpv5-d16 -mfloat-abi=hard -mthumb -Wl,--start-group -lc -lm -Wl,--end-group
+Assignment.elf Assignment.map: $(OBJS) $(USER_OBJS) C:\Users\Panit\OneDrive\Documents\STM32_WorkSpace\MAD_assignment_ADC\STM32F767ZITX_FLASH.ld makefile objects.list $(OPTIONAL_TOOL_DEPS)
+	arm-none-eabi-gcc -o "Assignment.elf" @"objects.list" $(USER_OBJS) $(LIBS) -mcpu=cortex-m7 -T"C:\Users\Panit\OneDrive\Documents\STM32_WorkSpace\MAD_assignment_ADC\STM32F767ZITX_FLASH.ld" --specs=nosys.specs -Wl,-Map="Assignment.map" -Wl,--gc-sections -static --specs=nano.specs -mfpu=fpv5-d16 -mfloat-abi=hard -mthumb -Wl,--start-group -lc -lm -Wl,--end-group
 	@echo 'Finished building target: $@'
 	@echo ' '
 
