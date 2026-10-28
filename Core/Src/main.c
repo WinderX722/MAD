@@ -42,7 +42,8 @@ typedef enum {
     STATE_START,
     STATE_SELECT,
     STATE_PLAYING,
-    STATE_RESULT
+    STATE_RESULT,
+    STATE_GAME_OVER
 } GameState;
 
 typedef struct {
@@ -62,6 +63,15 @@ uint8_t selected_song = 0;
 volatile bool btn_pressed[4] = {false, false, false, false};
 
 uint32_t score = 0;
+uint32_t perfect_count = 0;
+#define FEVER_HITS_REQUIRED 50U
+#define FEVER_DURATION_MS 10000U
+static bool fever_active = false;
+static uint32_t fever_charge = 0;
+static uint32_t fever_started = 0;
+static uint32_t fever_last_frame = 0;
+static uint16_t fever_drawn_width = 255U;
+static uint16_t fever_drawn_color = 0;
 uint32_t combo = 0;
 uint32_t max_combo = 0;
 uint32_t feedback_until = 0;
@@ -127,6 +137,57 @@ static void MPU_Config(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+/* Each note spans its lane's 40-pixel width. Cache one RGB565 value per row.
+ * Compose overlapping notes first, then update only changed runs of rows.
+ * Rectangle size API keeps all writes within X=20..224 and Y=100..319. */
+#define NOTE_RENDER_ROWS (320 - NOTE_AREA_TOP)
+static uint16_t note_previous_rows[4][NOTE_RENDER_ROWS];
+static uint16_t note_next_rows[4][NOTE_RENDER_ROWS];
+
+static void Notes_RenderReset(void)
+{
+    /* Called after the screen is cleared at the start of each game. */
+    memset(note_previous_rows, 0, sizeof(note_previous_rows));
+}
+
+static void Notes_Render(uint32_t frame_time)
+{
+    memset(note_next_rows, 0, sizeof(note_next_rows));
+    uint16_t color = fever_active ? YELLOW : CYAN;
+    for (int i = 0; i < note_count; ++i) {
+        if (beatmap[i].hit || !beatmap[i].active || beatmap[i].lane >= 4U)
+            continue;
+        int32_t remaining = (int32_t)beatmap[i].hit_time - (int32_t)frame_time;
+        int32_t top = HIT_LINE_Y - (int32_t)(remaining * fall_speed);
+        int32_t bottom = top + 15; /* Exclusive end; 15 pixels tall. */
+        if (bottom <= NOTE_AREA_TOP || top >= 320) continue;
+        if (top < NOTE_AREA_TOP) top = NOTE_AREA_TOP;
+        if (bottom > 320) bottom = 320;
+        for (int32_t y = top; y < bottom; ++y)
+            note_next_rows[beatmap[i].lane][y - NOTE_AREA_TOP] = color;
+    }
+    for (uint16_t lane = 0; lane < 4; ++lane) {
+        uint16_t row = 0;
+        while (row < NOTE_RENDER_ROWS) {
+            if (note_previous_rows[lane][row] == note_next_rows[lane][row]) {
+                ++row;
+                continue;
+            }
+            uint16_t first = row;
+            uint16_t fill = note_next_rows[lane][row];
+            do {
+                note_previous_rows[lane][row] = fill;
+                ++row;
+            } while (row < NOTE_RENDER_ROWS &&
+                     note_next_rows[lane][row] == fill &&
+                     note_previous_rows[lane][row] != fill);
+            ILI9341_Draw_Rectangle(20 + lane * 55, NOTE_AREA_TOP + first,
+                                  40, row - first, fill);
+        }
+    }
+}
+
+
 /* Result screen: RGB565 colors and 6x8 font cells. */
 #define RESULT_GRAY   ((uint16_t)0x8410)
 #define RESULT_BLUE   ((uint16_t)0x867F)
@@ -136,6 +197,7 @@ static void MPU_Config(void);
 static uint32_t result_rainbow_started = 0;
 static uint32_t result_last_frame = 0;
 static bool result_all_perfect = false;
+static bool result_ss = false;
 
 typedef struct {
     const char *grade;
@@ -145,18 +207,18 @@ typedef struct {
 } ResultInfo;
 
 static ResultInfo Result_Evaluate(uint32_t points, uint32_t combo_max,
-                                  uint32_t total_notes)
+                                  uint32_t total_notes, uint32_t perfect_hits)
 {
     ResultInfo info = {"D", RESULT_GRAY, false, false};
     if (total_notes == 0U) return info;
 
     uint64_t full_score = (uint64_t)total_notes * 100U;
     info.full_combo = (combo_max == total_notes);
-    info.all_perfect = ((uint64_t)points == full_score);
+    info.all_perfect = (perfect_hits == total_notes);
 
     /* Compare exact percentages: no rounding of 99.x% to SS. */
     uint64_t scaled_score = (uint64_t)points * 100U;
-    if (info.all_perfect) {
+    if ((uint64_t)points >= full_score) {
         info.grade = "SS";
         info.color = YELLOW;
     } else if (scaled_score > full_score * 80U) {
@@ -202,12 +264,73 @@ static uint16_t Result_RainbowColor(uint32_t elapsed)
     return (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
 }
 
+static void Fever_Update(void)
+{
+    if (fever_active && (uint32_t)(HAL_GetTick() - fever_started) >= FEVER_DURATION_MS) {
+        fever_active = false;
+        fever_charge = 0;
+        combo_border_valid = false;
+    }
+}
+
+static void Fever_Reset(void)
+{
+    fever_active = false;
+    fever_charge = 0;
+    fever_started = 0;
+    fever_drawn_width = 255U;
+    fever_drawn_color = 0;
+    fever_last_frame = 0;
+    perfect_count = 0;
+    combo_border_valid = false;
+}
+
+static void Fever_AwardHit(bool perfect)
+{
+    Fever_Update();
+    uint32_t base = perfect ? 100U : 50U;
+    score += fever_active ? (base * 3U / 2U) : base;
+    if (perfect) ++perfect_count;
+    /* The 50th hit fills the gauge; bonus begins with subsequent hits.
+     * Hits during Fever do not charge the next Fever. Misses do not reset charge. */
+    if (!fever_active && ++fever_charge >= FEVER_HITS_REQUIRED) {
+        fever_charge = FEVER_HITS_REQUIRED;
+        fever_active = true;
+        fever_started = HAL_GetTick();
+        fever_last_frame = fever_started - 50U;
+        combo_border_valid = false;
+    }
+}
+
+static void Fever_Draw(void)
+{
+    uint32_t now = HAL_GetTick();
+    uint16_t width = (uint16_t)(78U * fever_charge / FEVER_HITS_REQUIRED);
+    uint16_t color = WHITE;
+    if (fever_active) {
+        if ((uint32_t)(now - fever_last_frame) < 50U) return;
+        fever_last_frame = now;
+        width = 78U;
+        color = Result_RainbowColor((uint32_t)(now - fever_started));
+    }
+    if (width == fever_drawn_width && color == fever_drawn_color) return;
+    /* Empty gauge has no outline/background other than the black screen. */
+    if (fever_drawn_width == 255U || width < fever_drawn_width)
+        ILI9341_Draw_Filled_Rectangle_Coord(155, 38, 233, 50, BLACK);
+    if (width > 0U)
+        ILI9341_Draw_Filled_Rectangle_Coord(155, 38, 155 + width, 50, color);
+    fever_drawn_width = width;
+    fever_drawn_color = color;
+}
+
 static void Result_Draw(void)
 {
     ResultInfo info = Result_Evaluate(score, max_combo,
-                                     note_count > 0 ? (uint32_t)note_count : 0U);
+                                     note_count > 0 ? (uint32_t)note_count : 0U,
+                                     perfect_count);
     char buf[32];
     result_all_perfect = info.all_perfect;
+    result_ss = (strcmp(info.grade, "SS") == 0);
     result_rainbow_started = HAL_GetTick();
     result_last_frame = result_rainbow_started;
 
@@ -217,25 +340,25 @@ static void Result_Draw(void)
     snprintf(buf, sizeof(buf), "MAX COMBO: %lu", (unsigned long)max_combo);
     Result_DrawCentered(buf, 116, WHITE, 2);
 
-    uint16_t grade_color = info.all_perfect ? Result_RainbowColor(0) : info.color;
+    uint16_t grade_color = result_ss ? Result_RainbowColor(0) : info.color;
     Result_DrawCentered(info.grade, 154, grade_color, 8);
     if (info.all_perfect)
         Result_DrawCentered("ALL PERFECT", 228, grade_color, 2);
     else if (info.full_combo)
         Result_DrawCentered("FULL COMBO", 228, RESULT_PINK, 2);
-    Result_DrawCentered("PRESS TO RETURN", 252, GREEN, 2);
+    Result_DrawCentered("PRESS TO RETURN", 250, GREEN, 2);
 }
 
 static void Result_Animate(void)
 {
-    if (!result_all_perfect) return;
+    if (!result_ss && !result_all_perfect) return;
     uint32_t now = HAL_GetTick();
     if ((uint32_t)(now - result_last_frame) < 80U) return;
     result_last_frame = now;
     uint16_t color = Result_RainbowColor((uint32_t)(now - result_rainbow_started));
     /* Repaint only the fixed text areas, without clearing the whole screen. */
-    Result_DrawCentered("SS", 154, color, 8);
-    Result_DrawCentered("ALL PERFECT", 228, color, 2);
+    if (result_ss) Result_DrawCentered("SS", 154, color, 8);
+    if (result_all_perfect) Result_DrawCentered("ALL PERFECT", 228, color, 2);
 }
 
 
@@ -264,7 +387,9 @@ static ComboLightColor Combo_Light_Color(uint32_t streak, uint32_t total)
 static void Combo_Border_Draw(ComboLightColor light)
 {
     uint16_t color = BLACK;
-    if (combo_border_enabled)
+    if (current_state == STATE_PLAYING && fever_active)
+        color = Result_RainbowColor((uint32_t)(HAL_GetTick() - fever_started));
+    else if (combo_border_enabled)
         color = (uint16_t)((((uint32_t)light.r * 31U / 1000U) << 11)
                          | (((uint32_t)light.g * 63U / 1000U) << 5)
                          | ((uint32_t)light.b * 31U / 1000U));
@@ -485,6 +610,63 @@ static void Combo_Preview_Update(void)
     Combo_Border_Draw(light);
     Combo_LED_Draw(light);
 }
+#define STARTING_LIVES 10U
+static uint8_t lives = STARTING_LIVES;
+static uint8_t displayed_lives = 255U;
+static uint32_t end_game_timer = 0;
+
+static void Lives_Draw(void)
+{
+    if (displayed_lives == lives) return;
+    static const uint16_t heart_rows[] = {
+        0x0E70, 0x3FFC, 0x7FFE, 0x7FFE, 0x7FFE,
+        0x3FFC, 0x1FF8, 0x0FF0, 0x07E0, 0x03C0, 0x0180
+    };
+    /* Score ends at X=149; reserve X=178..234 for the life HUD. */
+    ILI9341_Draw_Filled_Rectangle_Coord(178, 6, 234, 29, BLACK);
+    for (uint16_t y = 0; y < 11; ++y) {
+        for (uint16_t x = 0; x < 16; ++x) {
+            if (heart_rows[y] & (0x8000U >> x)) {
+                ILI9341_Draw_Filled_Rectangle_Coord(
+                    181 + x, 11 + y, 182 + x, 12 + y, RED);
+            }
+        }
+    }
+    char text[4];
+    snprintf(text, sizeof(text), "%u", (unsigned int)lives);
+    ILI9341_Draw_Text(text, 204, 10, WHITE, 2, BLACK);
+    displayed_lives = lives;
+}
+
+static void Lives_Reset(void)
+{
+    lives = STARTING_LIVES;
+    displayed_lives = 255U;
+    end_game_timer = 0;
+    Lives_Draw();
+}
+
+static void Lives_Lose(void)
+{
+    Fever_Update();
+    if (current_state != STATE_PLAYING || lives == 0U || fever_active) return;
+    --lives;
+    Lives_Draw();
+    if (lives != 0U) return;
+
+    current_state = STATE_GAME_OVER;
+    state_changed = true;
+    HAL_TIM_Base_Stop_IT(&htim4);
+    uint32_t current_arr = __HAL_TIM_GET_AUTORELOAD(&htim2);
+    __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, current_arr);
+    buzzer_stop_time = 0;
+    feedback_until = 0;
+    end_game_timer = 0;
+    for (int i = 0; i < 4; ++i) btn_pressed[i] = false;
+    RGB_SetColor(0, 0, 0);
+}
+
+
 /* USER CODE END 0 */
 
 /**
@@ -607,6 +789,8 @@ int main(void)
                   30, 230, combo_border_enabled ? CYAN : WHITE, 2, BLACK);
           }
           else if (current_state == STATE_PLAYING) {
+              Fever_Reset();
+              Lives_Reset();
               score = 0;
               combo = 0;
               max_combo = 0;
@@ -615,6 +799,7 @@ int main(void)
               fall_speed = 0.15f * ((float)speed_percent / 100.0f);
 
               Load_Song(selected_song);
+              Notes_RenderReset();
 
               for(int i = 0; i < 4; i++)
                   btn_pressed[i] = false;
@@ -624,6 +809,7 @@ int main(void)
               HAL_TIM_Base_Start_IT(&htim4);
 
               Update_Combo_Display();
+              Fever_Draw();
               Update_RGB_By_Combo(combo);
 
               ILI9341_Draw_Horizontal_Line(
@@ -632,6 +818,10 @@ int main(void)
                   240 - 2 * COMBO_BORDER_WIDTH,
                   RED
               );
+          }
+          else if (current_state == STATE_GAME_OVER) {
+              Result_DrawCentered("GAME OVER", 100, RED, 4);
+              Result_DrawCentered("PRESS TO RETURN", 180, GREEN, 2);
           }
           else if (current_state == STATE_RESULT) {
               HAL_TIM_Base_Stop_IT(&htim4);
@@ -656,6 +846,7 @@ int main(void)
       }
 
       if (current_state == STATE_PLAYING && !state_changed) {
+          Fever_Update();
           if (feedback_until != 0 &&
               HAL_GetTick() >= feedback_until)
           {
@@ -674,6 +865,15 @@ int main(void)
           }
 
           bool all_notes_done = true;
+          const uint32_t frame_time = global_time;
+          /* One time snapshot for input, expiry and rendering this frame. */
+          for (int i = 0; i < note_count; ++i) {
+              if (!beatmap[i].hit) {
+                  int32_t remaining = (int32_t)beatmap[i].hit_time - (int32_t)frame_time;
+                  if (remaining * fall_speed <= HIT_LINE_Y + 20)
+                      beatmap[i].active = true;
+              }
+          }
 
           // --- ส่วนที่ 1: ตรวจสอบการกดปุ่ม (EXTI) ---
           for (int lane = 0; lane < 4; lane++) {
@@ -682,7 +882,7 @@ int main(void)
                   for (int i = 0; i < note_count; i++) {
                       if (beatmap[i].lane == lane && !beatmap[i].hit && beatmap[i].active) {
 
-                          int32_t time_diff = abs((int32_t)beatmap[i].hit_time - (int32_t)global_time);
+                          int32_t time_diff = abs((int32_t)beatmap[i].hit_time - (int32_t)frame_time);
 
                           /* Ignore presses outside the hit window; keep the note. */
                           if (time_diff > GREAT_WINDOW_MS) {
@@ -690,7 +890,7 @@ int main(void)
                           }
 
                           if (time_diff <= PERFECT_WINDOW_MS) {
-                              score += 100;
+                              Fever_AwardHit(true);
                               combo++;
                               Show_Hit_Feedback("PERFECT!");
                               if (combo > max_combo) max_combo = combo;
@@ -698,7 +898,7 @@ int main(void)
                               Play_Buzzer(beatmap[i].freq); // เล่นเสียง Buzzer
                           }
                           else if (time_diff <= GREAT_WINDOW_MS) {
-                              score += 50;
+                              Fever_AwardHit(false);
                               combo++;
                               Show_Hit_Feedback("GREAT!");
                               if (combo > max_combo) max_combo = combo;
@@ -711,97 +911,34 @@ int main(void)
                           beatmap[i].hit = true;
                           beatmap[i].active = false;
 
-                          // ลบตัวโน้ตออกจากหน้าจออย่างปลอดภัย
-                          uint16_t x_pos = 20 + (beatmap[i].lane * 55);
-                          int16_t clear_top = beatmap[i].last_y;
-
-                          if (clear_top < NOTE_AREA_TOP) clear_top = NOTE_AREA_TOP;
-                          int16_t clear_bottom = beatmap[i].last_y + 15;
-                          if (clear_bottom > NOTE_DRAW_BOTTOM) clear_bottom = NOTE_DRAW_BOTTOM;
-
-                          if (clear_bottom >= 0 && clear_top <= clear_bottom) {
-                              ILI9341_Draw_Filled_Rectangle_Coord(x_pos, clear_top, x_pos + 40, clear_bottom, BLACK);
-                          }
                           break; // ทำลายลูปเพื่อจัดการโน้ตทีละตัว
                       }
                   }
               }
           }
 
-          // --- ส่วนที่ 2: อัปเดตตำแหน่งของตัวโน้ต ---
-          for (int i = 0; i < note_count; i++) {
-              if (!beatmap[i].hit) {
+          // Mark expired notes once; the renderer clears their previous pixels.
+          for (int i = 0; i < note_count; ++i) {
+              if (beatmap[i].hit) continue;
+              int32_t remaining = (int32_t)beatmap[i].hit_time - (int32_t)frame_time;
+              if (remaining < -GREAT_WINDOW_MS) {
+                  beatmap[i].hit = true;
+                  beatmap[i].active = false;
+                  combo = 0;
+                  Lives_Lose();
+                  if (current_state == STATE_GAME_OVER) break;
+                  Show_Hit_Feedback("MISS!");
+                  Update_Combo_Display();
+                  Update_RGB_By_Combo(combo);
+              } else {
                   all_notes_done = false;
-
-                  int32_t time_to_hit = (int32_t)beatmap[i].hit_time - (int32_t)global_time;
-                  if (time_to_hit * fall_speed <= HIT_LINE_Y + 20) {
-                      beatmap[i].active = true;
-                  }
-
-                  int16_t current_y = beatmap[i].y;
-
-                  // เริ่มวาดเมื่อปลายโน้ตโผล่พ้นขอบบนจอ (current_y + 15 >= 0)
-                  if (beatmap[i].active &&
-                      current_y + 15 >= NOTE_AREA_TOP &&
-                      current_y < NOTE_DRAW_BOTTOM) {
-                      uint16_t x_pos = 20 + (beatmap[i].lane * 55);
-
-                      if (current_y != beatmap[i].last_y) {
-
-                          // 1. ลบเฉพาะ "ส่วนหาง" ที่ลอยผ่านมาแล้ว
-                          if (current_y > beatmap[i].last_y) {
-                              int16_t clear_top = (beatmap[i].last_y < 0) ? 0 : beatmap[i].last_y;
-
-                              // [แก้บักตรงนี้] สั่งลบกินพื้นที่ลงมาเผื่อ 1 พิกเซล เพื่อบังคับให้ไลบรารีทำงานเสมอ
-                              int16_t clear_bottom = current_y + 1;
-
-                              // เคลียร์ความยาวไม่เกินขนาดของตัวโน้ต
-                              if (clear_bottom > beatmap[i].last_y + 15) {
-                                  clear_bottom = beatmap[i].last_y + 15;
-                              }
-                              if (clear_bottom > NOTE_DRAW_BOTTOM) clear_bottom = NOTE_DRAW_BOTTOM;
-
-                              if (clear_bottom >= 0 && clear_top <= clear_bottom) {
-                                  ILI9341_Draw_Filled_Rectangle_Coord(x_pos, clear_top, x_pos + 40, clear_bottom, BLACK);
-                              }
-                          }
-
-                          // 2. วาดตัวโน้ตใหม่ (วาดทับลงไปเลย)
-                          int16_t draw_y = current_y;
-
-                          if (draw_y < NOTE_AREA_TOP) draw_y = NOTE_AREA_TOP;
-                          int16_t y_bottom = (current_y + 15 < NOTE_DRAW_BOTTOM) ? current_y + 15 : NOTE_DRAW_BOTTOM;
-                          ILI9341_Draw_Filled_Rectangle_Coord(x_pos, draw_y, x_pos + 40, y_bottom, CYAN);
-
-                          beatmap[i].last_y = current_y;
-                      }
-                  }
-
-                  // Expire the note when the late hit window closes.
-                  if (time_to_hit < -GREAT_WINDOW_MS && beatmap[i].active) {
-                      beatmap[i].hit = true;
-                      beatmap[i].active = false;
-
-                      combo = 0;
-
-                      Show_Hit_Feedback("MISS!");
-
-                      Update_Combo_Display();
-                      Update_RGB_By_Combo(combo);
-
-                      uint16_t x_pos = 20 + (beatmap[i].lane * 55);
-                      int16_t clear_top = beatmap[i].last_y;
-
-                      if (clear_top < NOTE_AREA_TOP) clear_top = NOTE_AREA_TOP;
-                      int16_t clear_bottom = beatmap[i].last_y + 15;
-                      if (clear_bottom > NOTE_DRAW_BOTTOM) clear_bottom = NOTE_DRAW_BOTTOM;
-
-                      if (clear_bottom >= 0 && clear_top <= clear_bottom) {
-                          ILI9341_Draw_Filled_Rectangle_Coord(x_pos, clear_top, x_pos + 40, clear_bottom, BLACK);
-                      }
-                  }
               }
           }
+
+          /* Do not let normal completion overwrite GAME OVER on the last note. */
+          if (current_state != STATE_PLAYING) continue;
+
+          Notes_Render(frame_time);
 
           // วาดเส้น Hit Line ซ้ำเพื่อปิดรอยแหว่ง
           ILI9341_Draw_Horizontal_Line(COMBO_BORDER_WIDTH, HIT_LINE_Y,
@@ -812,9 +949,9 @@ int main(void)
           ILI9341_Draw_Text(score_buf, 5, 10, WHITE, 2, BLACK);
 
           Update_Combo_Display();
+          Fever_Draw();
           Combo_Border_Update();
 
-          static uint32_t end_game_timer = 0;
           if (all_notes_done) {
               if (end_game_timer == 0) {
                   end_game_timer = HAL_GetTick(); // เริ่มจับเวลา
@@ -931,7 +1068,7 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin) {
             state_changed = true;
         }
     }
-    else if (current_state == STATE_RESULT) {
+    else if (current_state == STATE_RESULT || current_state == STATE_GAME_OVER) {
         current_state = STATE_SELECT;
         state_changed = true;
     }
@@ -947,13 +1084,7 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim) {
             // 1. อัปเดตตัวแปรเวลาของระบบ Global Time
             global_time++;
 
-            // 2. คำนวณตำแหน่งใหม่ของตัวโน้ต
-            for (int i = 0; i < note_count; i++) {
-                if (!beatmap[i].hit && beatmap[i].active) {
-                    int32_t time_diff = (int32_t)beatmap[i].hit_time - (int32_t)global_time;
-                    beatmap[i].y = HIT_LINE_Y - (int16_t)(time_diff * fall_speed);
-                }
-            }
+            /* Positions are computed once per main-loop frame, not in the ISR. */
         }
     }
 }
